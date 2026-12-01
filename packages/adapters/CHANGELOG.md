@@ -1,5 +1,11 @@
 # @storagesdk/adapters
 
+## 0.12.2
+
+### Patch Changes
+
+- 9ac260d: Neon adapter: read the region from the branch endpoint hostname when `region` is omitted, instead of always defaulting to `us-east-2`. Neon Object Storage now runs in `us-east-2`, `us-east-1`, `eu-central-1`, and `ap-southeast-1`.
+
 ## 0.12.1
 
 ### Patch Changes

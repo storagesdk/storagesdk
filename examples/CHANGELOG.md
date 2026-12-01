@@ -1,5 +1,13 @@
 # @storagesdk/examples
 
+## 0.0.18
+
+### Patch Changes
+
+- Updated dependencies [9ac260d]
+  - @storagesdk/adapters@0.12.2
+  - @storagesdk/ai@0.4.1
+
 ## 0.0.17
 
 ### Patch Changes
