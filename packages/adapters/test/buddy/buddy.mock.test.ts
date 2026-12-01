@@ -14,6 +14,7 @@ import {
   type BuddyEntry,
   type BuddyVersion,
   retryAfterMs,
+  sleep,
 } from '../../src/buddy/client.js';
 import { buddyConfigFromEnv } from '../../src/buddy/env.js';
 import {
@@ -73,7 +74,11 @@ interface MockState {
     match: (method: string, url: URL) => boolean;
     times: number;
   }[];
-  hooks: { beforeCreateVersion?: ((name: string) => void) | undefined };
+  hooks: {
+    beforeCreateVersion?: ((name: string) => void) | undefined;
+    /** Runs on every copy-status GET of a version that is still COPYING. */
+    onCopyPoll?: (() => void) | undefined;
+  };
   calls: { method: string; path: string }[];
   /** How the next copies behave: extra COPYING polls, failure, or no status at all (older API). */
   copy: { polls: number; fail: boolean; legacy: boolean };
@@ -311,6 +316,7 @@ async function handle(
   if (content === undefined) {
     if (method === 'GET') {
       if (version.status === 'COPYING') {
+        state.hooks.onCopyPoll?.();
         if ((version.pendingPolls ?? 0) > 0) {
           version.pendingPolls = (version.pendingPolls ?? 0) - 1;
         } else version.status = version.copyFails ? 'COPY_FAILED' : 'READY';
@@ -494,6 +500,10 @@ describe('buddy adapter unit', () => {
       );
       expect((limited.cause as BuddyApiError).retryAfterMs).toBe(12_000);
 
+      expect(
+        asStorageError(new BuddyApiError(429, 'Too many requests')).message
+      ).toBe('rate limited by Buddy (429): Too many requests');
+
       const down = asStorageError(new BuddyApiError(503, 'maintenance'));
       expect(down.message).toBe('Buddy unavailable (503): maintenance');
 
@@ -512,6 +522,7 @@ describe('buddy adapter unit', () => {
       expect(asStorageError(abort).code).toBe('Aborted');
       expect(asStorageError(new Error('boom')).code).toBe('Provider');
       expect(asStorageError('weird', 'p').message).toBe('p failed');
+      expect(asStorageError('weird').message).toBe('Buddy error');
     });
 
     it('parses Retry-After as seconds or as an HTTP date', () => {
@@ -553,6 +564,15 @@ describe('buddy adapter unit', () => {
           token: 'fallback',
           project: 'proj',
           apiUrl: 'https://api.eu.buddy.works',
+        });
+        vi.stubEnv('BUDDY_PROJECT', '');
+        vi.stubEnv('BUDDY_VERSION', 'main');
+        vi.stubEnv('BUDDY_API_URL', '');
+        expect(buddyConfigFromEnv()).toEqual({
+          workspace: 'ws',
+          artifact: 'art',
+          token: 'fallback',
+          version: 'main',
         });
         vi.stubEnv('BUDDY_API_TOKEN', '');
         expect(() => buddyConfigFromEnv()).toThrow(/BUDDY_TOKEN/);
@@ -1070,6 +1090,459 @@ describe('buddy adapter unit', () => {
       expect(await adapter.url('u/v w.txt')).toBe(
         'https://api.buddy.works/workspaces/mock-workspace/artifacts/art00001/versions/v00001/content/download/u/v%20w.txt'
       );
+    });
+  });
+
+  describe('client', () => {
+    afterEach(() => vi.stubGlobal('fetch', mockFetch));
+
+    it('sleep rejects at once on an aborted signal', async () => {
+      await expect(sleep(10_000, AbortSignal.abort())).rejects.toMatchObject({
+        code: 'Aborted',
+      });
+    });
+
+    it('falls back to a generic message when the error body is unreadable', async () => {
+      vi.stubGlobal('fetch', async () => ({
+        ok: false,
+        status: 500,
+        headers: new Headers(),
+        text: () => Promise.reject(new Error('stream broke')),
+      }));
+      const client = new BuddyClient('https://api.buddy.works', 'w', 't', {
+        maxAttempts: 1,
+      });
+      await expect(client.request('GET', '/x')).rejects.toMatchObject({
+        status: 500,
+        message: 'GET /x failed (500)',
+      });
+    });
+
+    it('json() resolves 204 No Content to undefined', async () => {
+      vi.stubGlobal('fetch', async () => new Response(null, { status: 204 }));
+      const client = new BuddyClient('https://api.buddy.works', 'w', 't');
+      await expect(client.json('DELETE', '/x')).resolves.toBeUndefined();
+    });
+  });
+
+  describe('resolution errors', () => {
+    const versionsListing = (m: string, u: URL): boolean =>
+      m === 'GET' && u.pathname.endsWith('/art00001/versions');
+
+    it('uses the artifact id directly when the lookup finds it', async () => {
+      const adapter = buddy({
+        workspace: 'mock-workspace',
+        artifact: state.artifactId,
+        token: 't',
+      });
+      await adapter.upload('a.txt', 'a');
+      expect(calls('GET', /^art00001$/)).toBe(1);
+      expect(calls('GET', /^$/)).toBe(0);
+    });
+
+    it('surfaces failures of the artifact lookup and of the listing', async () => {
+      state.failures.push({
+        match: (m, u) => m === 'GET' && u.pathname.endsWith('/mock-artifact'),
+        status: 401,
+        times: 1,
+      });
+      await expect(adapterFactory().list()).rejects.toMatchObject({
+        code: 'Unauthorized',
+      });
+      state.failures.push({
+        match: (m, u) => m === 'GET' && u.pathname.endsWith('/artifacts'),
+        status: 403,
+        times: 1,
+      });
+      await expect(adapterFactory().list()).rejects.toMatchObject({
+        code: 'Unauthorized',
+      });
+    });
+
+    it('names the project when the artifact is missing from it', async () => {
+      const adapter = buddy({
+        workspace: 'w',
+        artifact: 'nope',
+        project: 'other-project',
+        token: 't',
+      });
+      await expect(adapter.list()).rejects.toMatchObject({
+        code: 'NotFound',
+        message: expect.stringContaining('(project other-project)'),
+      });
+    });
+
+    it('surfaces a failing version listing', async () => {
+      state.failures.push({ match: versionsListing, status: 403, times: 1 });
+      await expect(
+        adapterFactory().list({ signal: new AbortController().signal })
+      ).rejects.toMatchObject({ code: 'Unauthorized' });
+    });
+
+    it('stops paging when the backend repeats the same rows', async () => {
+      const page = [];
+      for (let i = 0; i < 100; i++) {
+        const v: MockVersion = {
+          id: `old${i}`,
+          version: `old-${i}`,
+          created_date: nowIso(),
+          files: new Map(),
+          dirs: new Set(),
+        };
+        state.versions.set(v.id, v);
+        page.push(versionJson(v));
+      }
+      state.failures.push({
+        match: (m, u) =>
+          versionsListing(m, u) && u.searchParams.get('page') === '2',
+        status: 200,
+        body: JSON.stringify({ versions: page }),
+        times: 1,
+      });
+      await adapterFactory().upload('a.txt', 'a', {
+        signal: new AbortController().signal,
+      });
+      expect(calls('GET', /^art00001\/versions$/)).toBe(1);
+      expect(calls('GET', /^200 /)).toBe(1);
+      expect(liveVersion()?.files.has('a.txt')).toBe(true);
+    });
+
+    it('surfaces a failed live-version create, and a Conflict nobody won', async () => {
+      const createVersion = (m: string, u: URL): boolean =>
+        m === 'POST' && u.pathname.endsWith('/art00001/versions');
+      state.failures.push({ match: createVersion, status: 403, times: 1 });
+      await expect(adapterFactory().upload('a.txt', 'a')).rejects.toMatchObject(
+        { code: 'Unauthorized' }
+      );
+      state.failures.push({
+        match: createVersion,
+        status: 400,
+        body: JSON.stringify({
+          errors: [{ message: 'Version name must be unique' }],
+        }),
+        times: 1,
+      });
+      await expect(adapterFactory().upload('a.txt', 'a')).rejects.toMatchObject(
+        { code: 'Conflict' }
+      );
+      expect(state.versions.size).toBe(0);
+    });
+  });
+
+  describe('version lifecycle errors', () => {
+    const versionDelete = (m: string, u: URL): boolean =>
+      m === 'DELETE' && /\/art00001\/versions\/v\d+$/.test(u.pathname);
+
+    it('deleting a fork whose version is gone only updates the manifest', async () => {
+      const adapter = adapterFactory();
+      await adapter.upload('a.txt', 'a');
+      await adapter.forks.delete('never-made');
+      expect(versionNames()).toEqual(['live']);
+    });
+
+    it('surfaces a failed version lookup on delete', async () => {
+      const adapter = adapterFactory();
+      await adapter.upload('a.txt', 'a');
+      state.failures.push({
+        match: (m, u) =>
+          m === 'GET' && u.pathname.endsWith('/art00001/versions'),
+        status: 403,
+        times: 1,
+      });
+      await expect(adapter.forks.delete('f1')).rejects.toMatchObject({
+        code: 'Unauthorized',
+      });
+    });
+
+    it('treats a version that vanished during DELETE as deleted', async () => {
+      const adapter = adapterFactory();
+      await adapter.upload('a.txt', 'a');
+      const snap = await adapter.snapshots.create();
+      state.failures.push({ match: versionDelete, status: 404, times: 1 });
+      await adapter.snapshots.delete(snap.id, {
+        signal: new AbortController().signal,
+      });
+      expect(await adapter.snapshots.list()).toEqual([]);
+    });
+
+    it('surfaces a refused version DELETE', async () => {
+      const adapter = adapterFactory();
+      await adapter.upload('a.txt', 'a');
+      const snap = await adapter.snapshots.create();
+      state.failures.push({ match: versionDelete, status: 403, times: 1 });
+      await expect(adapter.snapshots.delete(snap.id)).rejects.toMatchObject({
+        code: 'Unauthorized',
+      });
+    });
+
+    it('surfaces a refused copy', async () => {
+      const adapter = adapterFactory();
+      await adapter.upload('a.txt', 'a');
+      state.failures.push({
+        match: (m, u) =>
+          m === 'POST' && u.pathname.endsWith('/art00001/versions'),
+        status: 403,
+        times: 1,
+      });
+      await expect(adapter.snapshots.create()).rejects.toMatchObject({
+        code: 'Unauthorized',
+      });
+      expect(versionNames()).toEqual(['live']);
+    });
+
+    it('keeps the copy error when the rollback fails too', async () => {
+      const adapter = adapterFactory();
+      await adapter.upload('a.txt', 'a');
+      const snap = await adapter.snapshots.create();
+      state.copy.fail = true;
+      state.failures.push({ match: versionDelete, status: 403, times: 2 });
+      await expect(adapter.snapshots.create()).rejects.toMatchObject({
+        code: 'Provider',
+        message: expect.stringContaining('failed'),
+      });
+      await expect(
+        adapter.forks.create({ name: 'f1', fromSnapshot: snap.id })
+      ).rejects.toMatchObject({
+        code: 'Provider',
+        message: expect.stringContaining('failed'),
+      });
+    });
+
+    it('gives up on a copy that never leaves COPYING', async () => {
+      const adapter = adapterFactory();
+      await adapter.upload('a.txt', 'a');
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        state.copy.polls = 1000;
+        state.hooks.onCopyPoll = () =>
+          vi.setSystemTime(Date.now() + 11 * 60 * 1000);
+        await expect(adapter.snapshots.create()).rejects.toMatchObject({
+          code: 'Provider',
+          message: expect.stringContaining('did not finish in 600 s'),
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(versionNames()).toEqual(['live']);
+    });
+
+    it('forks.create without a recorded fromSnapshot fails with NotFound', async () => {
+      const adapter = adapterFactory();
+      await adapter.upload('a.txt', 'a');
+      await expect(
+        adapter.forks.create({ name: 'f1', fromSnapshot: 'nope' })
+      ).rejects.toMatchObject({ code: 'NotFound' });
+      await adapter.forks.create({ name: 'f1' });
+      await expect(adapter.forks.create({ name: 'f1' })).rejects.toMatchObject({
+        code: 'Conflict',
+      });
+    });
+  });
+
+  describe('files', () => {
+    const fileLookup = (m: string, u: URL): boolean =>
+      m === 'GET' && u.pathname.endsWith('/content/a.txt');
+
+    it('head, download, upload and delete pass the signal through', async () => {
+      const adapter = adapterFactory();
+      const { signal } = new AbortController();
+      await adapter.upload('a.txt', 'abc', { signal });
+      expect(await adapter.head('a.txt', { signal })).toMatchObject({
+        path: 'a.txt',
+        size: 3,
+        etag: expect.stringMatching(/^sha256:/),
+      });
+      expect((await adapter.download('a.txt', { signal })).size).toBe(3);
+      await adapter.delete('a.txt', { signal });
+      await expect(adapter.head('a.txt')).rejects.toMatchObject({
+        code: 'NotFound',
+      });
+    });
+
+    it('fills in size and etag Buddy leaves out', async () => {
+      const adapter = adapterFactory();
+      await adapter.upload('a.txt', 'abc');
+      state.failures.push({
+        match: (m, u) => m === 'GET' && u.pathname.endsWith('/content'),
+        status: 200,
+        body: JSON.stringify({
+          contents: [{ type: 'FILE', name: 'a.txt', path: '/a.txt' }],
+        }),
+        times: 1,
+      });
+      expect((await adapter.list()).items).toEqual([
+        expect.objectContaining({ path: 'a.txt', size: 0, etag: '' }),
+      ]);
+    });
+
+    it('treats a listing without contents as empty', async () => {
+      const adapter = adapterFactory();
+      await adapter.upload('a.txt', 'abc');
+      const empty = (match: (m: string, u: URL) => boolean) =>
+        state.failures.push({ match, status: 200, body: '{}', times: 1 });
+      empty((m, u) => m === 'GET' && u.pathname.endsWith('/content'));
+      expect((await adapter.list()).items).toEqual([]);
+      empty(fileLookup);
+      await expect(adapter.head('a.txt')).rejects.toMatchObject({
+        code: 'NotFound',
+      });
+    });
+
+    it('surfaces a refused file lookup', async () => {
+      const adapter = adapterFactory();
+      await adapter.upload('a.txt', 'abc');
+      state.failures.push({ match: fileLookup, status: 403, times: 1 });
+      await expect(adapter.head('a.txt')).rejects.toMatchObject({
+        code: 'Unauthorized',
+      });
+    });
+
+    it('sorts listings Buddy returns out of order', async () => {
+      const adapter = adapterFactory();
+      await adapter.upload('a.txt', 'a');
+      await adapter.upload('b.txt', 'b');
+      await adapter.upload('c.txt', 'c');
+      const entry = (name: string): BuddyEntry => ({
+        type: 'FILE',
+        name,
+        path: `/${name}`,
+        size: 1,
+        checksum: 'sha256:0',
+      });
+      state.failures.push({
+        match: (m, u) => m === 'GET' && u.pathname.endsWith('/content'),
+        status: 200,
+        body: JSON.stringify({
+          contents: [entry('c.txt'), entry('a.txt'), entry('b.txt')],
+        }),
+        times: 1,
+      });
+      expect((await adapter.list()).items.map((i) => i.path)).toEqual([
+        'a.txt',
+        'b.txt',
+        'c.txt',
+      ]);
+    });
+
+    it('skips directories outside the prefix or before the cursor', async () => {
+      const adapter = adapterFactory();
+      for (const p of ['a/1.txt', 'b/1.txt', 'c/1.txt', 'ab.txt']) {
+        await adapter.upload(p, 'x');
+      }
+      state.calls = [];
+      expect(
+        (await adapter.list({ prefix: 'a' })).items.map((i) => i.path)
+      ).toEqual(['a/1.txt', 'ab.txt']);
+      expect(calls('GET', /content\/[bc]$/)).toBe(0);
+
+      const seen: string[] = [];
+      let cursor: string | undefined;
+      do {
+        const page = await adapter.list({
+          limit: 1,
+          ...(cursor ? { cursor } : {}),
+        });
+        seen.push(...page.items.map((i) => i.path));
+        cursor = page.cursor;
+      } while (cursor);
+      expect(seen).toEqual(['a/1.txt', 'ab.txt', 'b/1.txt', 'c/1.txt']);
+    });
+
+    it('treats a file removed during delete as deleted', async () => {
+      const adapter = adapterFactory();
+      await adapter.upload('a.txt', 'a');
+      const fileDelete = (m: string, u: URL): boolean =>
+        m === 'DELETE' && u.pathname.endsWith('/content/a.txt');
+      state.failures.push({
+        match: fileDelete,
+        status: 400,
+        body: JSON.stringify({
+          errors: [{ message: 'File server error (code: 9): path not exists' }],
+        }),
+        times: 1,
+      });
+      await adapter.delete('a.txt');
+      state.failures.push({ match: fileDelete, status: 403, times: 1 });
+      await expect(adapter.delete('a.txt')).rejects.toMatchObject({
+        code: 'Unauthorized',
+      });
+    });
+
+    it('stops pruning directories when the signal aborts mid-listing', async () => {
+      const adapter = adapterFactory();
+      await adapter.upload('p/only.txt', 'x');
+      const controller = new AbortController();
+      state.networkFailures.push({
+        match: (m, u) => {
+          const hit = m === 'GET' && /content\/p$/.test(u.pathname);
+          if (hit) controller.abort();
+          return hit;
+        },
+        times: 1,
+      });
+      await expect(
+        adapter.delete('p/only.txt', { signal: controller.signal })
+      ).rejects.toMatchObject({ code: 'Aborted' });
+      expect(liveVersion()?.files.has('p/only.txt')).toBe(false);
+    });
+
+    it('works without retry options and refuses presigned uploads', async () => {
+      const adapter = buddy({
+        workspace: 'mock-workspace',
+        artifact: state.identifier,
+        project: state.project,
+        token: 't',
+      });
+      await adapter.upload('a.txt', 'a');
+      await expect(adapter.uploadUrl('a.txt')).rejects.toMatchObject({
+        code: 'NotSupported',
+      });
+    });
+  });
+
+  describe('fork views', () => {
+    it('expose the full adapter API of the fork', async () => {
+      const adapter = adapterFactory();
+      await adapter.upload('a.txt', 'abc');
+      const parentSnap = await adapter.snapshots.create();
+      expect(
+        (await adapter.snapshots.get(parentSnap.id).head('a.txt')).size
+      ).toBe(3);
+
+      await adapter.forks.create({ name: 'f1' });
+      const fork = adapter.forks.get('f1');
+      expect((await fork.head('a.txt')).size).toBe(3);
+      expect(await fork.url('a.txt')).toMatch(/\/content\/download\/a\.txt$/);
+      await fork.copy('a.txt', 'b.txt');
+      await fork.move('b.txt', 'c.txt');
+      expect((await fork.list()).items.map((i) => i.path)).toEqual([
+        'a.txt',
+        'c.txt',
+      ]);
+      await expect(fork.uploadUrl('x')).rejects.toMatchObject({
+        code: 'NotSupported',
+      });
+
+      const snap = await fork.snapshots.create();
+      expect((await fork.snapshots.head(snap.id)).id).toBe(snap.id);
+
+      await fork.forks.create({ name: 'nested' });
+      expect((await fork.forks.list()).map((f) => f.name)).toEqual(['nested']);
+      expect((await fork.forks.head('nested')).name).toBe('nested');
+      const nested = fork.forks.get('nested');
+      expect((await nested.list()).items.map((i) => i.path)).toEqual([
+        'a.txt',
+        'c.txt',
+      ]);
+      await nested.upload('d.txt', 'd');
+      expect((await fork.forks.diff('nested')).added).toEqual(['d.txt']);
+      await fork.forks.merge('nested');
+      expect(
+        new TextDecoder().decode((await fork.download('d.txt')).body)
+      ).toBe('d');
+      await fork.forks.rebase('nested');
+      await fork.forks.delete('nested');
+      expect(await fork.forks.list()).toEqual([]);
     });
   });
 });

@@ -437,7 +437,8 @@ async function copyVersion(
 /**
  * How a version view behaves. Only the live tree creates its version on
  * first use; fork and snapshot views must already exist (`NotFound`
- * otherwise), and snapshot views reject writes.
+ * otherwise). Snapshot views are only handed out through `snapshotView`,
+ * which exposes the four read methods.
  */
 type ViewMode = 'live' | 'fork' | 'snapshot';
 
@@ -448,7 +449,6 @@ function impl(
   mode: ViewMode
 ): Adapter<BuddyRaw> {
   const { client, config } = ctx;
-  const writable = mode !== 'snapshot';
 
   const versionId = (signal?: AbortSignal): Promise<string> =>
     resolveVersionId(ctx, version, {
@@ -571,7 +571,8 @@ function impl(
         entries.sort((left, right) => {
           const l = left.entry.type === 'DIR' ? `${left.path}/` : left.path;
           const r = right.entry.type === 'DIR' ? `${right.path}/` : right.path;
-          return l < r ? -1 : l > r ? 1 : 0;
+          // Paths within one directory listing are unique.
+          return l < r ? -1 : 1;
         });
         for (const { entry, path } of entries) {
           checkSignal(opts?.signal);
@@ -774,27 +775,27 @@ function impl(
             message: `fork ${opts.name} already exists`,
           });
         }
-        if (
-          opts.fromSnapshot !== undefined &&
-          !meta.snapshots.some((s) => s.id === opts.fromSnapshot)
-        ) {
+        // `defineAdapter` snapshots the parent first when the caller gave
+        // no `fromSnapshot`, so a fork is always copied from a snapshot
+        // this location recorded.
+        const base = meta.snapshots.find((s) => s.id === opts.fromSnapshot);
+        if (!base) {
           throw new StorageError({
             code: 'NotFound',
             message: `snapshot ${opts.fromSnapshot} not found`,
           });
         }
-        const source = opts.fromSnapshot ?? version;
         const forkVersion = await forkVersionName(version, opts.name);
         await versionId(opts.signal);
         try {
-          await copyVersion(ctx, forkVersion, source, opts.signal);
+          await copyVersion(ctx, forkVersion, base.id, opts.signal);
           opts.onProgress?.({ copied: 1, total: 1 });
           // The copy carries the parent's manifest; replace it with the
           // fork's own (empty, pointing back at the parent).
           const forkImpl = impl(ctx, forkVersion, 'fork');
           const forkManifest: Manifest = emptyManifest({
             location: version,
-            snapshotId: opts.fromSnapshot ?? null,
+            snapshotId: base.id,
           });
           await writeManifest(forkImpl, forkManifest);
 
@@ -802,9 +803,7 @@ function impl(
           const info: ForkInfo = {
             name: opts.name,
             createdAt: new Date(),
-            ...(opts.fromSnapshot !== undefined
-              ? { fromSnapshot: opts.fromSnapshot }
-              : {}),
+            fromSnapshot: base.id,
           };
           latest.forks.push(info);
           await writeManifest(adapter, latest);
@@ -856,21 +855,6 @@ function impl(
       diff: (name, opts) => defaultDiff(adapter, name, opts),
     },
   };
-
-  // Snapshot views never write; `defineAdapter` only ever hands callers
-  // the four read methods, but guard the raw object too.
-  if (!writable) {
-    const readOnly = (): never => {
-      throw new StorageError({
-        code: 'NotSupported',
-        message: `buddy: version ${version} is a read-only snapshot`,
-      });
-    };
-    adapter.upload = readOnly;
-    adapter.delete = readOnly;
-    adapter.copy = readOnly;
-    adapter.move = readOnly;
-  }
 
   return adapter;
 }
