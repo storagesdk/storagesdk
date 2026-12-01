@@ -29,6 +29,7 @@ import {
   type BuddyVersion,
   DEFAULT_API_URL,
   encodePath,
+  sleep,
 } from './client.js';
 import { asStorageError } from './errors.js';
 
@@ -355,11 +356,55 @@ async function listDirectory(
   }
 }
 
+const COPY_POLL_FIRST_MS = 50;
+const COPY_POLL_MAX_MS = 1000;
+const COPY_TIMEOUT_MS = 10 * 60 * 1000;
+
 /**
- * Create version `name` as a server-side copy of version `from`. Buddy
- * completes the copy before answering the POST, so the new version is
- * readable as soon as this resolves. Its reported `size` is filled in
- * asynchronously a few seconds later and is not used here.
+ * Wait until a copied version leaves `COPYING`. Buddy rejects reads and
+ * writes on a version while it is being copied, so a fork or snapshot is
+ * only handed out once it is `READY`. A local copy is usually ready by the
+ * first poll; the backoff only matters for copies between servers.
+ */
+async function waitForCopy(
+  ctx: Context,
+  artifactId: string,
+  version: BuddyVersion,
+  signal?: AbortSignal
+): Promise<void> {
+  let status = version.status;
+  let delay = COPY_POLL_FIRST_MS;
+  const deadline = Date.now() + COPY_TIMEOUT_MS;
+  while (status === 'COPYING') {
+    if (Date.now() > deadline) {
+      throw new StorageError({
+        code: 'Provider',
+        message: `buddy: copy of version ${version.version} did not finish in ${COPY_TIMEOUT_MS / 1000} s`,
+      });
+    }
+    const current = await ctx.client.json<BuddyVersion>(
+      'GET',
+      `/artifacts/${artifactId}/versions/${version.id}`,
+      signal ? { signal } : {}
+    );
+    status = current.status;
+    if (status !== 'COPYING') break;
+    await sleep(delay, signal);
+    delay = Math.min(delay * 2, COPY_POLL_MAX_MS);
+  }
+  if (status === 'COPY_FAILED') {
+    throw new StorageError({
+      code: 'Provider',
+      message: `buddy: copy of version ${version.version} failed`,
+    });
+  }
+}
+
+/**
+ * Create version `name` as a server-side copy of version `from` and wait
+ * until Buddy reports it `READY` (see `waitForCopy`). Its reported `size`
+ * is filled in asynchronously a few seconds later and is not used here.
+ * On failure the version may already exist; callers roll it back.
  */
 async function copyVersion(
   ctx: Context,
@@ -381,6 +426,11 @@ async function copyVersion(
     throw asStorageError(err);
   }
   ctx.versionIds.set(name, created.id);
+  try {
+    await waitForCopy(ctx, artifactId, created, signal);
+  } catch (err) {
+    throw asStorageError(err);
+  }
   return created;
 }
 

@@ -7,6 +7,11 @@ export interface BuddyVersion {
   version: string;
   size: number;
   created_date: string;
+  /**
+   * Copy state. A version created with `from` starts as `COPYING`; every
+   * other version is `READY`. Absent on API builds that predate it.
+   */
+  status?: 'READY' | 'COPYING' | 'COPY_FAILED';
   note?: string;
   version_url?: string;
 }

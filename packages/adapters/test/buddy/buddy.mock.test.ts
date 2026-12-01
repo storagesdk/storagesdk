@@ -30,8 +30,9 @@ import { storageAdapterTestSuite } from '../../src/test-suite.js';
  * It models the behaviours the adapter is written around:
  *
  * - versions are addressed by hash id, listed with `page`/`per_page`;
- * - `POST /versions` with `from` completes the copy before answering and
- *   never bumps `created_date` afterwards;
+ * - `POST /versions` with `from` answers `status: COPYING`; the version
+ *   turns `READY` (or `COPY_FAILED`) on a later `GET`, and `created_date`
+ *   never changes afterwards;
  * - directory listings are one level deep, carry a leading slash on
  *   `path`, and a directory survives the deletion of its last file;
  * - `GET .../content/<file>` answers with the file's own entry;
@@ -46,6 +47,11 @@ interface MockVersion {
   /** Directories that exist independently of files (Buddy keeps them). */
   dirs: Set<string>;
   copyFrom?: string;
+  /** Defaults to READY. */
+  status?: 'READY' | 'COPYING' | 'COPY_FAILED';
+  /** GETs that still answer COPYING before the copy settles. */
+  pendingPolls?: number;
+  copyFails?: boolean;
 }
 
 interface MockState {
@@ -69,6 +75,8 @@ interface MockState {
   }[];
   hooks: { beforeCreateVersion?: ((name: string) => void) | undefined };
   calls: { method: string; path: string }[];
+  /** How the next copies behave: extra COPYING polls, failure, or no status at all (older API). */
+  copy: { polls: number; fail: boolean; legacy: boolean };
 }
 
 const state: MockState = {
@@ -81,6 +89,7 @@ const state: MockState = {
   networkFailures: [],
   hooks: {},
   calls: [],
+  copy: { polls: 0, fail: false, legacy: false },
 };
 
 function resetState(): void {
@@ -90,6 +99,7 @@ function resetState(): void {
   state.networkFailures = [];
   state.hooks = {};
   state.calls = [];
+  state.copy = { polls: 0, fail: false, legacy: false };
 }
 
 function nowIso(): string {
@@ -108,6 +118,7 @@ function versionJson(v: MockVersion): BuddyVersion {
     version: v.version,
     size: sizeOf(v),
     created_date: v.created_date,
+    ...(state.copy.legacy ? {} : { status: v.status ?? 'READY' }),
   };
 }
 
@@ -285,6 +296,9 @@ async function handle(
         created_date: nowIso(),
         files: new Map(source?.files),
         dirs: new Set(source?.dirs),
+        status: source ? 'COPYING' : 'READY',
+        pendingPolls: state.copy.polls,
+        copyFails: state.copy.fail,
       };
       state.versions.set(created.id, created);
       return jsonResponse(versionJson(created), 201);
@@ -295,7 +309,14 @@ async function handle(
   const version = state.versions.get(versionId);
   if (!version) return errorResponse(404, 'Version not found');
   if (content === undefined) {
-    if (method === 'GET') return jsonResponse(versionJson(version));
+    if (method === 'GET') {
+      if (version.status === 'COPYING') {
+        if ((version.pendingPolls ?? 0) > 0) {
+          version.pendingPolls = (version.pendingPolls ?? 0) - 1;
+        } else version.status = version.copyFails ? 'COPY_FAILED' : 'READY';
+      }
+      return jsonResponse(versionJson(version));
+    }
     if (method === 'DELETE') {
       state.versions.delete(versionId);
       return new Response(null, { status: 204 });
@@ -748,13 +769,13 @@ describe('buddy adapter unit', () => {
   });
 
   describe('version copy', () => {
-    it('uses the copy as soon as POST answers, without polling the version', async () => {
+    it('checks the copy status once when the copy is ready by the first poll', async () => {
       const adapter = adapterFactory();
       await adapter.upload('a.txt', 'abc');
       state.calls = [];
       const snap = await adapter.snapshots.create();
       const fork = await adapter.forks.create({ name: 'f1' });
-      expect(calls('GET', /^art00001\/versions\/v\d+$/)).toBe(0);
+      expect(calls('GET', /^art00001\/versions\/v\d+$/)).toBe(3);
       // The fork without fromSnapshot snapshots live first: three copies.
       expect(calls('POST', /^art00001\/versions$/)).toBe(3);
       expect(versionNames()).toEqual(
@@ -771,6 +792,65 @@ describe('buddy adapter unit', () => {
           (await adapter.forks.get(fork.name).download('a.txt')).body
         )
       ).toBe('abc');
+    });
+
+    it('keeps polling while the version is COPYING', async () => {
+      const adapter = adapterFactory();
+      await adapter.upload('a.txt', 'abc');
+      state.copy.polls = 3;
+      state.calls = [];
+      const snap = await adapter.snapshots.create();
+      expect(calls('GET', /^art00001\/versions\/v\d+$/)).toBe(4);
+      expect(
+        await adapter.snapshots
+          .get(snap.id)
+          .download('a.txt')
+          .then((i) => i.size)
+      ).toBe(3);
+    });
+
+    it('fails and rolls back a snapshot whose copy ends COPY_FAILED', async () => {
+      const adapter = adapterFactory();
+      await adapter.upload('a.txt', 'abc');
+      state.copy.fail = true;
+      await expect(adapter.snapshots.create()).rejects.toMatchObject({
+        code: 'Provider',
+        message: expect.stringContaining('failed'),
+      });
+      expect(versionNames()).toEqual(['live']);
+      expect(await adapter.snapshots.list()).toEqual([]);
+    });
+
+    it('fails and rolls back a fork whose copy ends COPY_FAILED', async () => {
+      const adapter = adapterFactory();
+      await adapter.upload('a.txt', 'abc');
+      const snap = await adapter.snapshots.create();
+      state.copy.fail = true;
+      await expect(
+        adapter.forks.create({ name: 'f1', fromSnapshot: snap.id })
+      ).rejects.toMatchObject({ code: 'Provider' });
+      expect(versionNames()).toEqual(['live', snap.id].sort());
+      expect(await adapter.forks.list()).toEqual([]);
+    });
+
+    it('stops polling when the signal aborts', async () => {
+      const adapter = adapterFactory();
+      await adapter.upload('a.txt', 'abc');
+      state.copy.polls = 1000;
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(), 120);
+      await expect(
+        adapter.snapshots.create({ signal: controller.signal })
+      ).rejects.toMatchObject({ code: 'Aborted' });
+    });
+
+    it('does not poll an API that reports no copy status', async () => {
+      const adapter = adapterFactory();
+      await adapter.upload('a.txt', 'abc');
+      state.copy.legacy = true;
+      state.calls = [];
+      await adapter.snapshots.create();
+      expect(calls('GET', /^art00001\/versions\/v\d+$/)).toBe(0);
     });
 
     it('removes the snapshot version when a step after the copy fails', async () => {

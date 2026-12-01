@@ -62,9 +62,13 @@ BUDDY_API_URL=https://api.buddy.works # optional
 
 - The live tree is one artifact version. Snapshots and forks are further
   versions of the same artifact, made with Buddy's server-side version
-  copy (`POST /versions` with `from`). Buddy completes the copy before it
-  answers, so the new version is readable right away. The version's
-  reported `size` is filled in a few seconds later and is not relied on.
+  copy (`POST /versions` with `from`). The new version starts as
+  `COPYING` and Buddy rejects reads and writes on it until it turns
+  `READY`, so the adapter polls `GET /versions/<id>` (50 ms, doubling to
+  1 s, up to 10 min) before handing it out. A local copy is usually ready
+  by the first poll. `COPY_FAILED` fails the snapshot or fork and removes
+  the version. The version's reported `size` is filled in a few seconds
+  later and is not relied on.
 - The SDK manifest is stored as `.storagesdk.metadata.json` at the root of
   each writable version and hidden from `list()`.
 - `list()` walks Buddy's one-level directory listings in path order and
@@ -88,9 +92,9 @@ BUDDY_API_URL=https://api.buddy.works # optional
   fails fast with a `Provider` error whose `cause.retryAfterMs` says how
   long Buddy asked for. Budget roughly: upload or download 1 request,
   `delete` 2 (plus one listing per directory level for nested paths and one
-  `DELETE` per emptied directory), `head` 1, `list` 1 per directory, snapshot 3, fork from a
-  snapshot 5, fork from live 8 (the SDK snapshots live first, so two
-  copies). The first call on a new adapter adds the artifact and version
+  `DELETE` per emptied directory), `head` 1, `list` 1 per directory, snapshot 4, fork from a
+  snapshot 6, fork from live 10 (the SDK snapshots live first, so two
+  copies), each copy counted with the one status poll a local copy needs. The first call on a new adapter adds the artifact and version
   lookups.
 - **Concurrent writes in one directory.** Two `delete()` calls racing on
   the last two files of a directory can each see the other file still
