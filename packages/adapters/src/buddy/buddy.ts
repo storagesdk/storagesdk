@@ -171,15 +171,26 @@ async function sha256Hex(bytes: Uint8Array): Promise<string> {
 }
 
 /**
- * Version name for a fork. Plain names are embedded verbatim so the
- * version is recognizable in the Buddy UI; anything else is hashed so
- * the name stays a valid, bounded identifier.
+ * Version name for a fork. Plain names are embedded verbatim
+ * (`<parent>-fork-<name>`) so the version is recognizable in the Buddy
+ * UI; anything else is hashed (`<parent>-forkh-<sha256 prefix>`) so the
+ * name stays a valid, bounded identifier.
+ *
+ * Names containing `fork` are always hashed. That keeps the mapping
+ * one-to-one: the last `fork` in a version name is the separator, so a
+ * fork named `a-fork-b` and a fork `b` of a fork `a` can never share a
+ * version.
  */
 async function forkVersionName(parent: string, name: string): Promise<string> {
-  if (/^[A-Za-z0-9._-]{1,80}$/.test(name)) return `${parent}-fork-${name}`;
+  if (/^[A-Za-z0-9._-]{1,80}$/.test(name) && !/fork/i.test(name)) {
+    return `${parent}-fork-${name}`;
+  }
   const hash = await sha256Hex(new TextEncoder().encode(name));
-  return `${parent}-fork-${hash.slice(0, 32)}`;
+  return `${parent}-forkh-${hash.slice(0, 32)}`;
 }
+
+/** Swallows a best-effort cleanup failure. */
+function ignore(): void {}
 
 async function resolveArtifactId(ctx: Context): Promise<string> {
   if (ctx.artifactId === undefined) {
@@ -404,7 +415,9 @@ async function waitForCopy(
  * Create version `name` as a server-side copy of version `from` and wait
  * until Buddy reports it `READY` (see `waitForCopy`). Its reported `size`
  * is filled in asynchronously a few seconds later and is not used here.
- * On failure the version may already exist; callers roll it back.
+ * A copy that fails after Buddy created the version is removed here.
+ * When Buddy refuses to create it (a name already taken, say), nothing
+ * is removed: the version under that name belongs to someone else.
  */
 async function copyVersion(
   ctx: Context,
@@ -429,6 +442,7 @@ async function copyVersion(
   try {
     await waitForCopy(ctx, artifactId, created, signal);
   } catch (err) {
+    await deleteVersionIfPresent(ctx, name).catch(ignore);
     throw asStorageError(err);
   }
   return created;
@@ -711,8 +725,8 @@ function impl(
         const id = nextSnapshotId(version);
         // Make sure the live version exists before asking Buddy to copy it.
         await versionId(opts?.signal);
+        await copyVersion(ctx, id, version, opts?.signal);
         try {
-          await copyVersion(ctx, id, version, opts?.signal);
           opts?.onProgress?.({ scanned: 1, total: 1 });
           const meta = await readManifest(adapter);
           const info: SnapshotInfo = {
@@ -724,7 +738,7 @@ function impl(
           await writeManifest(adapter, meta);
           return info;
         } catch (err) {
-          await deleteVersionIfPresent(ctx, id).catch(() => {});
+          await deleteVersionIfPresent(ctx, id).catch(ignore);
           throw asStorageError(err);
         }
       },
@@ -787,8 +801,8 @@ function impl(
         }
         const forkVersion = await forkVersionName(version, opts.name);
         await versionId(opts.signal);
+        await copyVersion(ctx, forkVersion, base.id, opts.signal);
         try {
-          await copyVersion(ctx, forkVersion, base.id, opts.signal);
           opts.onProgress?.({ copied: 1, total: 1 });
           // The copy carries the parent's manifest; replace it with the
           // fork's own (empty, pointing back at the parent).
@@ -809,7 +823,7 @@ function impl(
           await writeManifest(adapter, latest);
           return info;
         } catch (err) {
-          await deleteVersionIfPresent(ctx, forkVersion).catch(() => {});
+          await deleteVersionIfPresent(ctx, forkVersion).catch(ignore);
           throw asStorageError(err);
         }
       },
@@ -884,12 +898,17 @@ function lazyImpl(
     resolved ??= versionName.then((name) => impl(ctx, name, 'fork'));
     return resolved;
   };
-  const raw: BuddyRaw = {
+  const raw: { -readonly [K in keyof BuddyRaw]: BuddyRaw[K] } = {
     client: ctx.client,
     workspace: ctx.config.workspace,
     artifact: ctx.config.artifact,
     version: '',
   };
+  // Registered before any call can await `target()`, so `raw.version` is
+  // set by the time the first call on the view proceeds.
+  versionName.then((name) => {
+    raw.version = name;
+  }, ignore);
   return {
     name: 'buddy',
     raw,

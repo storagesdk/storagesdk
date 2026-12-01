@@ -986,13 +986,71 @@ describe('buddy adapter unit', () => {
       await adapter.forks.create({ name: 'spaces are not allowed' });
       const names = versionNames();
       expect(names).toContain('live-fork-feature.1');
-      expect(names.some((n) => /^live-fork-[0-9a-f]{32}$/.test(n))).toBe(true);
+      expect(names.some((n) => /^live-forkh-[0-9a-f]{32}$/.test(n))).toBe(true);
       expect(
         new TextDecoder().decode(
           (await adapter.forks.get('spaces are not allowed').download('a.txt'))
             .body
         )
       ).toBe('a');
+    });
+
+    it('never maps a nested fork and a sibling fork onto one version', async () => {
+      const adapter = adapterFactory();
+      await adapter.upload('a.txt', 'a');
+      await adapter.forks.create({ name: 'a' });
+      await adapter.forks.get('a').forks.create({ name: 'b' });
+      await adapter.forks.get('a').forks.get('b').upload('nested.txt', 'n');
+      // Embedded verbatim, this name would be live-fork-a-fork-b, the
+      // nested fork's version.
+      await adapter.forks.create({ name: 'a-fork-b' });
+      await adapter.forks.get('a-fork-b').upload('sibling.txt', 's');
+      const names = versionNames();
+      expect(names).toContain('live-fork-a-fork-b');
+      expect(names.some((n) => /^live-forkh-[0-9a-f]{32}$/.test(n))).toBe(true);
+      expect(
+        (await adapter.forks.get('a').forks.get('b').list()).items.map(
+          (i) => i.path
+        )
+      ).toEqual(['a.txt', 'nested.txt']);
+      expect(
+        (await adapter.forks.get('a-fork-b').list()).items.map((i) => i.path)
+      ).toEqual(['a.txt', 'sibling.txt']);
+    });
+
+    it('leaves a version it did not create alone when the name is taken', async () => {
+      // Another location on the same artifact owns version live-fork-f1.
+      const other = buddy({
+        workspace: 'mock-workspace',
+        artifact: state.identifier,
+        project: state.project,
+        token: 'test-token',
+        version: 'live-fork-f1',
+        retry: NO_RETRY_WAIT,
+      });
+      await other.upload('theirs.txt', 't');
+      const adapter = adapterFactory();
+      await adapter.upload('a.txt', 'a');
+      await expect(adapter.forks.create({ name: 'f1' })).rejects.toMatchObject({
+        code: 'Conflict',
+      });
+      expect(versionNames()).toContain('live-fork-f1');
+      expect((await other.list()).items.map((i) => i.path)).toEqual([
+        'theirs.txt',
+      ]);
+      expect(await adapter.forks.list()).toEqual([]);
+    });
+
+    it('reports the resolved version name on a fork view', async () => {
+      const adapter = adapterFactory();
+      await adapter.upload('a.txt', 'a');
+      await adapter.forks.create({ name: 'f1' });
+      const fork = adapter.forks.get('f1');
+      await fork.list();
+      expect(fork.raw.version).toBe('live-fork-f1');
+      const nested = fork.forks.get('spaces here');
+      await expect(nested.list()).rejects.toMatchObject({ code: 'NotFound' });
+      expect(nested.raw.version).toMatch(/^live-fork-f1-forkh-[0-9a-f]{32}$/);
     });
 
     it('rolls back the fork version when a step after the copy fails', async () => {
