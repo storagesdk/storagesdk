@@ -98,9 +98,12 @@ const MULTIPART_COPY_THRESHOLD = 5 * 1000 * 1000 * 1000;
 // encoded (S3 rejects raw JSON chars like `{`, `,`, `"` in tag values),
 // chunked into value-sized pieces, then stored under sortable tag keys
 // (`storagesdk-manifest-NN`). Base64 inflates the payload by ~4/3 — net
-// capacity is still ~9.6 KB of JSON per manifest, plenty for hundreds of
-// snapshots/forks.
+// capacity is ~9.6 KB of JSON inline. When a manifest outgrows the
+// remaining bucket-tag budget, it spills to the `MANIFEST_PATH` object
+// and is referenced from a single `storagesdk-manifest-ref` tag (or read
+// directly from `MANIFEST_PATH` if all 50 slots are already user tags).
 const MANIFEST_TAG_PREFIX = 'storagesdk-manifest-';
+const MANIFEST_REF_TAG = `${MANIFEST_TAG_PREFIX}ref`;
 const MANIFEST_TAG_VALUE_MAX = 256;
 const MANIFEST_TAG_COUNT_MAX = 50;
 
@@ -1137,12 +1140,25 @@ async function readFromTags(
     throw err;
   }
 
-  const ours = tagSet
-    .filter((t) => (t.Key ?? '').startsWith(MANIFEST_TAG_PREFIX))
-    .sort((a, b) => (a.Key ?? '').localeCompare(b.Key ?? ''));
-  if (ours.length === 0) return emptyManifest();
+  const ours = tagSet.filter((t) =>
+    (t.Key ?? '').startsWith(MANIFEST_TAG_PREFIX)
+  );
+  if (ours.length === 0) {
+    // If all 50 tag slots are occupied by user tags, an earlier write
+    // spilled directly to MANIFEST_PATH without room for a ref tag.
+    if (tagSet.length >= MANIFEST_TAG_COUNT_MAX) {
+      return readFromObject(client, bucket);
+    }
+    return emptyManifest();
+  }
 
-  const b64 = ours.map((t) => t.Value ?? '').join('');
+  const ref = ours.find((t) => t.Key === MANIFEST_REF_TAG);
+  if (ref) {
+    return readFromObject(client, bucket, ref.Value || MANIFEST_PATH);
+  }
+
+  const chunks = ours.sort((a, b) => (a.Key ?? '').localeCompare(b.Key ?? ''));
+  const b64 = chunks.map((t) => t.Value ?? '').join('');
   const json = Buffer.from(b64, 'base64').toString('utf-8');
   return parseManifest(json);
 }
@@ -1166,6 +1182,10 @@ async function writeToTags(
   const userTags = existing.filter(
     (t) => !(t.Key ?? '').startsWith(MANIFEST_TAG_PREFIX)
   );
+  const ourTags = existing.filter((t) =>
+    (t.Key ?? '').startsWith(MANIFEST_TAG_PREFIX)
+  );
+  const hadRefTag = ourTags.some((t) => t.Key === MANIFEST_REF_TAG);
 
   const json = serializeManifest(m);
   const b64 = Buffer.from(json, 'utf-8').toString('base64');
@@ -1178,14 +1198,29 @@ async function writeToTags(
     });
   }
 
-  const total = userTags.length + chunks.length;
-  if (total > MANIFEST_TAG_COUNT_MAX) {
-    throw new StorageError({
-      code: 'NotSupported',
-      message:
-        `manifest does not fit in S3 bucket-tag capacity (${chunks.length} ` +
-        `manifest tags + ${userTags.length} user tags > ${MANIFEST_TAG_COUNT_MAX})`,
-    });
+  if (userTags.length + chunks.length > MANIFEST_TAG_COUNT_MAX) {
+    // Write the manifest object first so existing tags stay valid if the
+    // object write fails, then point to it with a single ref tag when a
+    // slot is available.
+    await writeToObject(client, bucket, m);
+    const alreadyPointing =
+      ourTags.length === 1 &&
+      ourTags[0]?.Key === MANIFEST_REF_TAG &&
+      ourTags[0]?.Value === MANIFEST_PATH;
+    if (userTags.length < MANIFEST_TAG_COUNT_MAX && !alreadyPointing) {
+      await client.send(
+        new PutBucketTaggingCommand({
+          Bucket: bucket,
+          Tagging: {
+            TagSet: [
+              ...userTags,
+              { Key: MANIFEST_REF_TAG, Value: MANIFEST_PATH },
+            ],
+          },
+        })
+      );
+    }
+    return;
   }
 
   await client.send(
@@ -1194,15 +1229,24 @@ async function writeToTags(
       Tagging: { TagSet: [...userTags, ...chunks] },
     })
   );
+
+  // Shrank back from object-backed manifest into inline tags: remove the
+  // old object best-effort so ListObjectsV2 stays clean.
+  if (hadRefTag) {
+    await client
+      .send(new DeleteObjectCommand({ Bucket: bucket, Key: MANIFEST_PATH }))
+      .catch(() => {});
+  }
 }
 
 async function readFromObject(
   client: S3Client,
-  bucket: string
+  bucket: string,
+  key: string = MANIFEST_PATH
 ): Promise<Manifest> {
   try {
     const out = await client.send(
-      new GetObjectCommand({ Bucket: bucket, Key: MANIFEST_PATH })
+      new GetObjectCommand({ Bucket: bucket, Key: key })
     );
     if (!out.Body) return emptyManifest();
     const text = await out.Body.transformToString();
