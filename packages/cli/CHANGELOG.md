@@ -1,5 +1,14 @@
 # @storagesdk/cli
 
+## 0.2.5
+
+### Patch Changes
+
+- Updated dependencies [11bb691]
+- Updated dependencies [1b9eb98]
+  - @storagesdk/adapters@0.13.0
+  - @storagesdk/ai@0.4.1
+
 ## 0.2.4
 
 ### Patch Changes
