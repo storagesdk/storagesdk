@@ -67,6 +67,7 @@ await fork.upload('hello.txt', 'mutated in fork only');
 | Mosaic | [`@storagesdk/adapters/mosaic`](./packages/adapters/src/mosaic/README.md) | [Mosaic Object Storage](https://storage.mosaicos.com) — S3-compatible object storage with self-serve signup. |
 | Bunny Storage | [`@storagesdk/adapters/bunny`](./packages/adapters/src/bunny/README.md) | [Bunny Storage](https://docs.bunny.net/storage) over the Edge Storage HTTP API. No extra dependency. |
 | Bunny Storage (S3) | [`@storagesdk/adapters/bunny-s3`](./packages/adapters/src/bunny-s3/README.md) | [Bunny Storage](https://docs.bunny.net/storage/s3) over its S3-compatible API, for zones created with S3 compatibility. |
+| Buddy | [`@storagesdk/adapters/buddy`](./packages/adapters/src/buddy/README.md) | [Buddy Artifacts](https://buddy.works/docs/api/artifacts) — artifact versions; snapshots and forks are server-side version copies. |
 | Filesystem | [`@storagesdk/adapters/fs`](./packages/adapters/src/fs/README.md) | Local `node:fs/promises`. For development and tests. |
 
 For the full, up-to-date list see **[storagesdk.dev/adapters](https://storagesdk.dev/adapters)**.

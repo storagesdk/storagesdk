@@ -40,6 +40,7 @@ describe('ADAPTERS', () => {
       'mosaic',
       'bunny',
       'bunny-s3',
+      'buddy',
     ]);
   });
 });

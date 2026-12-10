@@ -4,6 +4,7 @@ import { AZURE_ENV_VARS, azureConfigFromEnv } from './azure/env.js';
 import { BACKBLAZE_ENV_VARS, backblazeConfigFromEnv } from './backblaze/env.js';
 import { BUNNY_ENV_VARS, bunnyConfigFromEnv } from './bunny/env.js';
 import { BUNNY_S3_ENV_VARS, bunnyS3ConfigFromEnv } from './bunny-s3/env.js';
+import { BUDDY_ENV_VARS, buddyConfigFromEnv } from './buddy/env.js';
 import {
   CODE_STORAGE_ENV_VARS,
   codeStorageConfigFromEnv,
@@ -61,6 +62,7 @@ export const ADAPTERS = [
   'mosaic',
   'bunny',
   'bunny-s3',
+  'buddy',
 ] as const;
 
 export type AdapterName = (typeof ADAPTERS)[number];
@@ -103,6 +105,7 @@ const ENV_VARS: Record<AdapterName, readonly AdapterEnvVar[]> = {
   mosaic: MOSAIC_ENV_VARS,
   bunny: BUNNY_ENV_VARS,
   'bunny-s3': BUNNY_S3_ENV_VARS,
+  buddy: BUDDY_ENV_VARS,
 };
 
 const CONFIG_BUILDERS: Record<AdapterName, () => unknown> = {
@@ -131,6 +134,7 @@ const CONFIG_BUILDERS: Record<AdapterName, () => unknown> = {
   mosaic: mosaicConfigFromEnv,
   bunny: bunnyConfigFromEnv,
   'bunny-s3': bunnyS3ConfigFromEnv,
+  buddy: buddyConfigFromEnv,
 };
 
 /**
@@ -216,5 +220,7 @@ async function loadAdapterFactory(
       return (await import('./bunny/index.js')).bunny as never;
     case 'bunny-s3':
       return (await import('./bunny-s3/index.js')).bunnyS3 as never;
+    case 'buddy':
+      return (await import('./buddy/index.js')).buddy as never;
   }
 }

@@ -100,6 +100,12 @@ export const ADAPTERS: AdapterEntry[] = [
     sub: '@storagesdk/adapters/wasabi',
   },
   {
+    name: 'Neon Object Storage',
+    short: 'Neon',
+    key: 'neon',
+    sub: '@storagesdk/adapters/neon',
+  },
+  {
     name: 'Mosaic Object Storage',
     short: 'Mosaic',
     key: 'mosaic',
@@ -116,6 +122,10 @@ export const ADAPTERS: AdapterEntry[] = [
     short: 'Bunny S3',
     key: 'bunny-s3',
     sub: '@storagesdk/adapters/bunny-s3',
+    name: 'Buddy Artifacts',
+    short: 'Buddy',
+    key: 'buddy',
+    sub: '@storagesdk/adapters/buddy',
   },
   {
     name: 'Supabase Storage',

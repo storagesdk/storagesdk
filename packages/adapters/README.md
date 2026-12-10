@@ -31,6 +31,7 @@ Each provider's SDK is an optional peer dependency. Install only the SDKs for ad
 | Mosaic | [`@storagesdk/adapters/mosaic`](./src/mosaic/README.md) | [Mosaic Object Storage](https://storage.mosaicos.com) — S3-compatible object storage with self-serve signup. |
 | Bunny Storage | [`@storagesdk/adapters/bunny`](./src/bunny/README.md) | [Bunny Storage](https://docs.bunny.net/storage) over the Edge Storage HTTP API. No extra dependency. |
 | Bunny Storage (S3) | [`@storagesdk/adapters/bunny-s3`](./src/bunny-s3/README.md) | [Bunny Storage](https://docs.bunny.net/storage/s3) over its S3-compatible API, for zones created with S3 compatibility. |
+| Buddy | [`@storagesdk/adapters/buddy`](./src/buddy/README.md) | [Buddy Artifacts](https://buddy.works/docs/api/artifacts) — artifact versions; snapshots and forks are server-side version copies. |
 | Filesystem | [`@storagesdk/adapters/fs`](./src/fs/README.md) | Local `node:fs/promises`. For development and tests. |
 
 For the full, up-to-date list see **[storagesdk.dev/adapters](https://storagesdk.dev/adapters)**.
@@ -54,6 +55,7 @@ ADAPTERS
 //             'vercel', 'github', 'webdav', 'backblaze', 'spaces',
 //             'wasabi', 'supabase', 'linode', 'fly', 'railway', 'neon', 'mosaic',
 //             'bunny', 'bunny-s3']
+//             'wasabi', 'supabase', 'linode', 'fly', 'railway', 'neon', 'mosaic', 'buddy']
 
 // What env vars does this adapter read?
 getAdapterEnvVars('tigris')
