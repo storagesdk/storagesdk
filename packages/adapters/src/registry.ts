@@ -2,9 +2,9 @@ import type { Adapter } from '@storagesdk/core/adapter';
 import { ARCHIL_ENV_VARS, archilConfigFromEnv } from './archil/env.js';
 import { AZURE_ENV_VARS, azureConfigFromEnv } from './azure/env.js';
 import { BACKBLAZE_ENV_VARS, backblazeConfigFromEnv } from './backblaze/env.js';
+import { BUDDY_ENV_VARS, buddyConfigFromEnv } from './buddy/env.js';
 import { BUNNY_ENV_VARS, bunnyConfigFromEnv } from './bunny/env.js';
 import { BUNNY_S3_ENV_VARS, bunnyS3ConfigFromEnv } from './bunny-s3/env.js';
-import { BUDDY_ENV_VARS, buddyConfigFromEnv } from './buddy/env.js';
 import {
   CODE_STORAGE_ENV_VARS,
   codeStorageConfigFromEnv,
