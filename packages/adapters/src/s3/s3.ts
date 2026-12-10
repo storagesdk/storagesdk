@@ -1253,19 +1253,21 @@ async function writeToTags(
       } catch (err) {
         if (!wasObjectBacked) {
           // Only delete MANIFEST_PATH if we can confirm storagesdk-manifest-ref
-          // was not applied (e.g. avoid deleting a live manifest if PutBucketTagging
-          // timed out after committing server-side). If re-reading tags fails,
-          // leave the object in place.
+          // was not applied. If PutBucketTagging timed out after committing
+          // storagesdk-manifest-ref -> MANIFEST_PATH server-side, treat the
+          // write as committed so callers don't destroy the newly created sibling.
+          // If re-reading tags fails, leave the object in place and rethrow.
           let refAbsent = false;
           try {
             const current = await client.send(
               new GetBucketTaggingCommand({ Bucket: bucket })
             );
-            const hasRef = (current.TagSet ?? []).some(
+            const refTag = (current.TagSet ?? []).find(
               (t) => t.Key === MANIFEST_REF_TAG
             );
-            if (hasRef) {
+            if (refTag) {
               objectBuckets.add(bucket);
+              if (refTag.Value === MANIFEST_PATH) return;
             } else {
               refAbsent = true;
             }
