@@ -34,6 +34,7 @@ class FakeS3 {
   putTaggingCalls = 0;
   failNextPutObject = false;
   failNextPutTaggingOnBucket: string | null = null;
+  timeoutAfterCommitPutTaggingOnBucket: string | null = null;
   denyGetObject = false;
 
   constructor(initialBuckets: string[]) {
@@ -117,6 +118,14 @@ class FakeS3 {
         }
       }
       b.tags = tagSet.map((t) => ({ ...t }));
+      if (this.timeoutAfterCommitPutTaggingOnBucket === bucketName) {
+        this.timeoutAfterCommitPutTaggingOnBucket = null;
+        const err = new Error(
+          'Simulated timeout after PutBucketTagging commit'
+        );
+        err.name = 'TimeoutError';
+        throw err;
+      }
       return {};
     }
     if (cmd instanceof PutObjectCommand) {
@@ -455,6 +464,26 @@ describe('s3 manifest storage overflow', () => {
 
     expect(root.tags).toEqual(preTags);
     expect(root.objects.has(MANIFEST_PATH)).toBe(false);
+  });
+
+  it('keeps the manifest object if PutBucketTagging times out after applying the ref tag', async () => {
+    const preExisting = buildManifestAtChunkCount(50);
+    const root = fake.bucket('root');
+    root.tags = encodeInlineManifestTags(preExisting);
+
+    const storage = makeStorage();
+    fake.timeoutAfterCommitPutTaggingOnBucket = 'root';
+
+    await expect(
+      storage.snapshots.create({ name: 'tag-timeout-after-commit' })
+    ).rejects.toThrow();
+
+    expect(root.tags).toEqual([
+      { Key: 'storagesdk-manifest-ref', Value: MANIFEST_PATH },
+    ]);
+    expect(root.objects.has(MANIFEST_PATH)).toBe(true);
+    const listed = await storage.snapshots.list();
+    expect(listed).toHaveLength(preExisting.snapshots.length + 1);
   });
 
   it('ignores 403 from GetObject when probing for an unreferenced manifest on tag-only buckets', async () => {

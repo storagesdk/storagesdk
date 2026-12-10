@@ -1252,11 +1252,37 @@ async function writeToTags(
         );
       } catch (err) {
         if (!wasObjectBacked) {
-          await client
-            .send(
-              new DeleteObjectCommand({ Bucket: bucket, Key: MANIFEST_PATH })
-            )
-            .catch(() => {});
+          // Only delete MANIFEST_PATH if we can confirm storagesdk-manifest-ref
+          // was not applied (e.g. avoid deleting a live manifest if PutBucketTagging
+          // timed out after committing server-side). If re-reading tags fails,
+          // leave the object in place.
+          let refAbsent = false;
+          try {
+            const current = await client.send(
+              new GetBucketTaggingCommand({ Bucket: bucket })
+            );
+            const hasRef = (current.TagSet ?? []).some(
+              (t) => t.Key === MANIFEST_REF_TAG
+            );
+            if (hasRef) {
+              objectBuckets.add(bucket);
+            } else {
+              refAbsent = true;
+            }
+          } catch (readErr) {
+            if (
+              (readErr as { name?: string } | null)?.name === 'NoSuchTagSet'
+            ) {
+              refAbsent = true;
+            }
+          }
+          if (refAbsent) {
+            await client
+              .send(
+                new DeleteObjectCommand({ Bucket: bucket, Key: MANIFEST_PATH })
+              )
+              .catch(() => {});
+          }
         }
         throw err;
       }
