@@ -311,7 +311,7 @@ describe('s3 manifest storage overflow', () => {
     expect(afterSecond.at(-1)?.id).toBe(second.id);
   });
 
-  it('preserves user tags when spilling to object storage and shrinking back to inline tags', async () => {
+  it('preserves user tags when spilling and stays object-backed after deletions', async () => {
     const userTags: Tag[] = Array.from({ length: 48 }, (_, i) => ({
       Key: `user-tag-${i}`,
       Value: `v${i}`,
@@ -340,7 +340,8 @@ describe('s3 manifest storage overflow', () => {
       Value: MANIFEST_PATH,
     });
 
-    // Delete all snapshots we created plus enough pre-existing ones to shrink back <= 2 chunks.
+    // Delete all snapshots; bucket stays object-backed (no DeleteObject race)
+    // and keeps user tags + ref tag intact.
     for (const id of createdIds) {
       await storage.snapshots.delete(id);
     }
@@ -348,20 +349,18 @@ describe('s3 manifest storage overflow', () => {
       await storage.snapshots.delete(s.id);
     }
 
-    expect(root.objects.has(MANIFEST_PATH)).toBe(false);
-    expect(root.tags?.some((t) => t.Key === 'storagesdk-manifest-ref')).toBe(
-      false
-    );
-    expect(root.tags?.some((t) => t.Key === 'storagesdk-manifest-00')).toBe(
-      true
-    );
+    expect(root.objects.has(MANIFEST_PATH)).toBe(true);
+    expect(root.tags).toContainEqual({
+      Key: 'storagesdk-manifest-ref',
+      Value: MANIFEST_PATH,
+    });
     expect(
       root.tags?.filter((t) => t.Key?.startsWith('user-tag-'))
     ).toHaveLength(48);
     expect(await storage.snapshots.list()).toEqual([]);
   });
 
-  it('falls back directly to the manifest object when all 50 tag slots are user tags', async () => {
+  it('recovers an unreferenced manifest object after user tags are removed or cleared', async () => {
     const userTags: Tag[] = Array.from({ length: 50 }, (_, i) => ({
       Key: `user-tag-${i}`,
       Value: `v${i}`,
@@ -370,14 +369,40 @@ describe('s3 manifest storage overflow', () => {
     root.tags = userTags;
 
     const storage = makeStorage();
-    const snap = await storage.snapshots.create({ name: 'full-user-tags' });
+    const snap1 = await storage.snapshots.create({ name: 'full-user-tags' });
 
     expect(root.tags).toHaveLength(50);
     expect(root.tags?.every((t) => t.Key?.startsWith('user-tag-'))).toBe(true);
     expect(root.objects.has(MANIFEST_PATH)).toBe(true);
+    expect((await storage.snapshots.list()).map((s) => s.id)).toEqual([
+      snap1.id,
+    ]);
 
-    const listed = await storage.snapshots.list();
-    expect(listed.map((s) => s.id)).toEqual([snap.id]);
+    // Removing some user tags (using a fresh Storage instance) still finds MANIFEST_PATH.
+    root.tags = userTags.slice(0, 10);
+    const freshAfterTrim = makeStorage();
+    expect((await freshAfterTrim.snapshots.list()).map((s) => s.id)).toEqual([
+      snap1.id,
+    ]);
+
+    // Clearing all tags (NoSuchTagSet) still finds MANIFEST_PATH.
+    root.tags = null;
+    const freshAfterClear = makeStorage();
+    expect((await freshAfterClear.snapshots.list()).map((s) => s.id)).toEqual([
+      snap1.id,
+    ]);
+
+    // Next write stays object-backed and attaches storagesdk-manifest-ref now that a slot is free.
+    const snap2 = await freshAfterClear.snapshots.create({
+      name: 'after-clear',
+    });
+    expect(root.tags).toEqual([
+      { Key: 'storagesdk-manifest-ref', Value: MANIFEST_PATH },
+    ]);
+    expect((await freshAfterClear.snapshots.list()).map((s) => s.id)).toEqual([
+      snap1.id,
+      snap2.id,
+    ]);
   });
 
   it('leaves existing tags intact if writing the overflow manifest object fails', async () => {

@@ -1088,12 +1088,13 @@ interface ManifestStore {
  */
 function createManifestStore(): ManifestStore {
   let mode: 'unknown' | 'tags' | 'object' = 'unknown';
+  const objectBuckets = new Set<string>();
 
   return {
     async read(client, bucket) {
       if (mode !== 'object') {
         try {
-          const m = await readFromTags(client, bucket);
+          const m = await readFromTags(client, bucket, objectBuckets);
           mode = 'tags';
           return m;
         } catch (err) {
@@ -1107,7 +1108,7 @@ function createManifestStore(): ManifestStore {
     async write(client, bucket, m) {
       if (mode !== 'object') {
         try {
-          await writeToTags(client, bucket, m);
+          await writeToTags(client, bucket, m, objectBuckets);
           mode = 'tags';
           return;
         } catch (err) {
@@ -1122,7 +1123,8 @@ function createManifestStore(): ManifestStore {
 
 async function readFromTags(
   client: S3Client,
-  bucket: string
+  bucket: string,
+  objectBuckets: Set<string>
 ): Promise<Manifest> {
   let tagSet: Tag[];
   try {
@@ -1131,10 +1133,15 @@ async function readFromTags(
     );
     tagSet = res.TagSet ?? [];
   } catch (err) {
-    // S3 returns NoSuchTagSet when no tags are set yet — that's "no manifest
-    // written," not an error. Pass anything else through so the caller can
-    // decide whether to fall back to object storage.
+    // S3 returns NoSuchTagSet when no tags are set yet. Check MANIFEST_PATH
+    // before assuming empty in case a previous write spilled directly to the
+    // object (e.g. when all 50 tag slots were user tags that were later removed).
     if ((err as { name?: string } | null)?.name === 'NoSuchTagSet') {
+      const fromObj = await readObjectIfPresent(client, bucket);
+      if (fromObj !== null) {
+        objectBuckets.add(bucket);
+        return fromObj;
+      }
       return emptyManifest();
     }
     throw err;
@@ -1144,16 +1151,19 @@ async function readFromTags(
     (t.Key ?? '').startsWith(MANIFEST_TAG_PREFIX)
   );
   if (ours.length === 0) {
-    // If all 50 tag slots are occupied by user tags, an earlier write
-    // spilled directly to MANIFEST_PATH without room for a ref tag.
-    if (tagSet.length >= MANIFEST_TAG_COUNT_MAX) {
-      return readFromObject(client, bucket);
+    // No manifest tags present: check MANIFEST_PATH in case an earlier write
+    // spilled directly to the object when all 50 tag slots were user tags.
+    const fromObj = await readObjectIfPresent(client, bucket);
+    if (fromObj !== null) {
+      objectBuckets.add(bucket);
+      return fromObj;
     }
     return emptyManifest();
   }
 
   const ref = ours.find((t) => t.Key === MANIFEST_REF_TAG);
   if (ref) {
+    objectBuckets.add(bucket);
     return readFromObject(client, bucket, ref.Value || MANIFEST_PATH);
   }
 
@@ -1166,7 +1176,8 @@ async function readFromTags(
 async function writeToTags(
   client: S3Client,
   bucket: string,
-  m: Manifest
+  m: Manifest,
+  objectBuckets: Set<string>
 ): Promise<void> {
   // Preserve any user-set tags on the bucket — PutBucketTagging is a full
   // replacement, so we round-trip the existing set and merge.
@@ -1198,11 +1209,19 @@ async function writeToTags(
     });
   }
 
-  if (userTags.length + chunks.length > MANIFEST_TAG_COUNT_MAX) {
+  // Once a bucket has spilled to MANIFEST_PATH, keep it object-backed rather
+  // than shrinking back and deleting MANIFEST_PATH (which would race against
+  // concurrent overflow writes or leave stale objects after 50-user-tag spills).
+  if (
+    hadRefTag ||
+    objectBuckets.has(bucket) ||
+    userTags.length + chunks.length > MANIFEST_TAG_COUNT_MAX
+  ) {
     // Write the manifest object first so existing tags stay valid if the
     // object write fails, then point to it with a single ref tag when a
     // slot is available.
     await writeToObject(client, bucket, m);
+    objectBuckets.add(bucket);
     const alreadyPointing =
       ourTags.length === 1 &&
       ourTags[0]?.Key === MANIFEST_REF_TAG &&
@@ -1229,21 +1248,13 @@ async function writeToTags(
       Tagging: { TagSet: [...userTags, ...chunks] },
     })
   );
-
-  // Shrank back from object-backed manifest into inline tags: remove the
-  // old object best-effort so ListObjectsV2 stays clean.
-  if (hadRefTag) {
-    await client
-      .send(new DeleteObjectCommand({ Bucket: bucket, Key: MANIFEST_PATH }))
-      .catch(() => {});
-  }
 }
 
-async function readFromObject(
+async function readObjectIfPresent(
   client: S3Client,
   bucket: string,
   key: string = MANIFEST_PATH
-): Promise<Manifest> {
+): Promise<Manifest | null> {
   try {
     const out = await client.send(
       new GetObjectCommand({ Bucket: bucket, Key: key })
@@ -1253,9 +1264,17 @@ async function readFromObject(
     return parseManifest(text);
   } catch (err) {
     const mapped = asStorageError(err);
-    if (mapped.code === 'NotFound') return emptyManifest();
+    if (mapped.code === 'NotFound') return null;
     throw mapped;
   }
+}
+
+async function readFromObject(
+  client: S3Client,
+  bucket: string,
+  key: string = MANIFEST_PATH
+): Promise<Manifest> {
+  return (await readObjectIfPresent(client, bucket, key)) ?? emptyManifest();
 }
 
 async function writeToObject(
