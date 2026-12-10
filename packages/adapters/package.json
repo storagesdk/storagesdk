@@ -100,6 +100,14 @@
       "types": "./dist/mosaic/index.d.ts",
       "default": "./dist/mosaic/index.js"
     },
+    "./bunny": {
+      "types": "./dist/bunny/index.d.ts",
+      "default": "./dist/bunny/index.js"
+    },
+    "./bunny-s3": {
+      "types": "./dist/bunny-s3/index.d.ts",
+      "default": "./dist/bunny-s3/index.js"
+    },
     "./buddy": {
       "types": "./dist/buddy/index.d.ts",
       "default": "./dist/buddy/index.js"
@@ -158,7 +166,9 @@
     "wasabi",
     "supabase",
     "linode",
-    "neon"
+    "neon",
+    "bunny",
+    "bunnycdn"
   ],
   "author": "",
   "license": "Apache-2.0",
