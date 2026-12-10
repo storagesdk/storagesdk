@@ -107,6 +107,7 @@
     "./bunny-s3": {
       "types": "./dist/bunny-s3/index.d.ts",
       "default": "./dist/bunny-s3/index.js"
+    },
     "./buddy": {
       "types": "./dist/buddy/index.d.ts",
       "default": "./dist/buddy/index.js"
