@@ -55,7 +55,6 @@ ADAPTERS
 //             'vercel', 'github', 'webdav', 'backblaze', 'spaces',
 //             'wasabi', 'supabase', 'linode', 'fly', 'railway', 'neon', 'mosaic',
 //             'bunny', 'bunny-s3']
-//             'wasabi', 'supabase', 'linode', 'fly', 'railway', 'neon', 'mosaic', 'buddy']
 
 // What env vars does this adapter read?
 getAdapterEnvVars('tigris')
