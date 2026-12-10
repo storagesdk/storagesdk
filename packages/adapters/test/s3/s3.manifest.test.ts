@@ -33,6 +33,8 @@ class FakeS3 {
   buckets = new Map<string, BucketState>();
   putTaggingCalls = 0;
   failNextPutObject = false;
+  failNextPutTaggingOnBucket: string | null = null;
+  denyGetObject = false;
 
   constructor(initialBuckets: string[]) {
     for (const b of initialBuckets) {
@@ -93,7 +95,14 @@ class FakeS3 {
     }
     if (cmd instanceof PutBucketTaggingCommand) {
       this.putTaggingCalls++;
-      const b = this.requireBucket(cmd.input.Bucket as string);
+      const bucketName = cmd.input.Bucket as string;
+      if (this.failNextPutTaggingOnBucket === bucketName) {
+        this.failNextPutTaggingOnBucket = null;
+        const err = new Error('Simulated PutBucketTagging failure');
+        err.name = 'InternalError';
+        throw err;
+      }
+      const b = this.requireBucket(bucketName);
       const tagSet = cmd.input.Tagging?.TagSet ?? [];
       if (tagSet.length > 50) {
         const err = new Error(`InvalidTag: >50 tags (${tagSet.length})`);
@@ -126,6 +135,13 @@ class FakeS3 {
       return { ETag: '"etag"' };
     }
     if (cmd instanceof GetObjectCommand) {
+      if (this.denyGetObject) {
+        const err = Object.assign(new Error('AccessDenied'), {
+          name: 'AccessDenied',
+          $metadata: { httpStatusCode: 403 },
+        });
+        throw err;
+      }
       const b = this.requireBucket(cmd.input.Bucket as string);
       const val = b.objects.get(cmd.input.Key as string);
       if (val === undefined) {
@@ -422,5 +438,53 @@ describe('s3 manifest storage overflow', () => {
     expect(root.objects.has(MANIFEST_PATH)).toBe(false);
     const listed = await storage.snapshots.list();
     expect(listed).toHaveLength(preExisting.snapshots.length);
+  });
+
+  it('cleans up the newly written manifest object if tagging fails on first spill', async () => {
+    const preExisting = buildManifestAtChunkCount(50);
+    const preTags = encodeInlineManifestTags(preExisting);
+    const root = fake.bucket('root');
+    root.tags = preTags;
+
+    const storage = makeStorage();
+    fake.failNextPutTaggingOnBucket = 'root';
+
+    await expect(
+      storage.snapshots.create({ name: 'tag-write-fails' })
+    ).rejects.toThrow();
+
+    expect(root.tags).toEqual(preTags);
+    expect(root.objects.has(MANIFEST_PATH)).toBe(false);
+  });
+
+  it('ignores 403 from GetObject when probing for an unreferenced manifest on tag-only buckets', async () => {
+    fake.denyGetObject = true;
+    const storage = makeStorage();
+
+    expect(await storage.snapshots.list()).toEqual([]);
+    expect(await storage.forks.list()).toEqual([]);
+  });
+
+  it('forgets spill state when a fork bucket is deleted and recreated with the same name', async () => {
+    const storage = makeStorage();
+    await storage.forks.create({ name: 'reuse-fork' });
+
+    // Force the fork bucket to spill to MANIFEST_PATH.
+    const forkBucket = fake.bucket('reuse-fork');
+    const preExisting = buildManifestAtChunkCount(50);
+    forkBucket.tags = encodeInlineManifestTags(preExisting);
+    const fork = storage.forks.get('reuse-fork');
+    await fork.snapshots.create({ name: 'spill-fork' });
+    expect(forkBucket.objects.has(MANIFEST_PATH)).toBe(true);
+
+    // Delete and recreate the fork with the same name: new bucket should use inline tags.
+    await storage.forks.delete('reuse-fork');
+    await storage.forks.create({ name: 'reuse-fork' });
+
+    const recreated = fake.bucket('reuse-fork');
+    expect(recreated.objects.has(MANIFEST_PATH)).toBe(false);
+    expect(
+      recreated.tags?.some((t) => t.Key === 'storagesdk-manifest-00')
+    ).toBe(true);
   });
 });

@@ -484,6 +484,7 @@ function impl(
         const meta = await manifest.read(client, bucket);
         meta.snapshots = meta.snapshots.filter((s) => s.id !== id);
         await deleteBucketIfPresent(client, id);
+        manifest.forget(id);
         await manifest.write(client, bucket, meta);
       },
 
@@ -568,6 +569,7 @@ function impl(
         const meta = await manifest.read(client, bucket);
         meta.forks = meta.forks.filter((f) => f.name !== name);
         await deleteBucketIfPresent(client, name);
+        manifest.forget(name);
         await manifest.write(client, bucket, meta);
       },
 
@@ -1070,6 +1072,7 @@ async function multipartCopy(
 interface ManifestStore {
   read(client: S3Client, bucket: string): Promise<Manifest>;
   write(client: S3Client, bucket: string, manifest: Manifest): Promise<void>;
+  forget(bucket: string): void;
 }
 
 /**
@@ -1118,6 +1121,10 @@ function createManifestStore(): ManifestStore {
       }
       await writeToObject(client, bucket, m);
     },
+
+    forget(bucket) {
+      objectBuckets.delete(bucket);
+    },
   };
 }
 
@@ -1137,7 +1144,9 @@ async function readFromTags(
     // before assuming empty in case a previous write spilled directly to the
     // object (e.g. when all 50 tag slots were user tags that were later removed).
     if ((err as { name?: string } | null)?.name === 'NoSuchTagSet') {
-      const fromObj = await readObjectIfPresent(client, bucket);
+      const fromObj = await readObjectIfPresent(client, bucket, MANIFEST_PATH, {
+        ignoreUnauthorized: true,
+      });
       if (fromObj !== null) {
         objectBuckets.add(bucket);
         return fromObj;
@@ -1153,7 +1162,9 @@ async function readFromTags(
   if (ours.length === 0) {
     // No manifest tags present: check MANIFEST_PATH in case an earlier write
     // spilled directly to the object when all 50 tag slots were user tags.
-    const fromObj = await readObjectIfPresent(client, bucket);
+    const fromObj = await readObjectIfPresent(client, bucket, MANIFEST_PATH, {
+      ignoreUnauthorized: true,
+    });
     if (fromObj !== null) {
       objectBuckets.add(bucket);
       return fromObj;
@@ -1220,25 +1231,37 @@ async function writeToTags(
     // Write the manifest object first so existing tags stay valid if the
     // object write fails, then point to it with a single ref tag when a
     // slot is available.
+    const wasObjectBacked = hadRefTag || objectBuckets.has(bucket);
     await writeToObject(client, bucket, m);
-    objectBuckets.add(bucket);
     const alreadyPointing =
       ourTags.length === 1 &&
       ourTags[0]?.Key === MANIFEST_REF_TAG &&
       ourTags[0]?.Value === MANIFEST_PATH;
     if (userTags.length < MANIFEST_TAG_COUNT_MAX && !alreadyPointing) {
-      await client.send(
-        new PutBucketTaggingCommand({
-          Bucket: bucket,
-          Tagging: {
-            TagSet: [
-              ...userTags,
-              { Key: MANIFEST_REF_TAG, Value: MANIFEST_PATH },
-            ],
-          },
-        })
-      );
+      try {
+        await client.send(
+          new PutBucketTaggingCommand({
+            Bucket: bucket,
+            Tagging: {
+              TagSet: [
+                ...userTags,
+                { Key: MANIFEST_REF_TAG, Value: MANIFEST_PATH },
+              ],
+            },
+          })
+        );
+      } catch (err) {
+        if (!wasObjectBacked) {
+          await client
+            .send(
+              new DeleteObjectCommand({ Bucket: bucket, Key: MANIFEST_PATH })
+            )
+            .catch(() => {});
+        }
+        throw err;
+      }
     }
+    objectBuckets.add(bucket);
     return;
   }
 
@@ -1253,7 +1276,8 @@ async function writeToTags(
 async function readObjectIfPresent(
   client: S3Client,
   bucket: string,
-  key: string = MANIFEST_PATH
+  key: string = MANIFEST_PATH,
+  opts?: { ignoreUnauthorized?: boolean }
 ): Promise<Manifest | null> {
   try {
     const out = await client.send(
@@ -1264,7 +1288,12 @@ async function readObjectIfPresent(
     return parseManifest(text);
   } catch (err) {
     const mapped = asStorageError(err);
-    if (mapped.code === 'NotFound') return null;
+    if (
+      mapped.code === 'NotFound' ||
+      (opts?.ignoreUnauthorized && mapped.code === 'Unauthorized')
+    ) {
+      return null;
+    }
     throw mapped;
   }
 }
