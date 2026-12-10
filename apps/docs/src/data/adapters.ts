@@ -122,6 +122,8 @@ export const ADAPTERS: AdapterEntry[] = [
     short: 'Bunny S3',
     key: 'bunny-s3',
     sub: '@storagesdk/adapters/bunny-s3',
+  },
+  {
     name: 'Buddy Artifacts',
     short: 'Buddy',
     key: 'buddy',
