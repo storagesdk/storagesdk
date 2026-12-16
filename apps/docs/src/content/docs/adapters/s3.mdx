@@ -9,7 +9,7 @@ section: adapters
 
 The S3 adapter targets [Amazon S3](https://aws.amazon.com/s3/) and any S3-compatible provider. Snapshots and forks land as **sibling buckets** populated by server-side `CopyObject`; siblings are co-located in the parent's region via `GetBucketLocation`.
 
-Manifest lineage lives at `.storagesdk.metadata.json` at the root of each bucket, filtered out of `list()` results.
+Manifest lineage is stored inline in bucket tags (`storagesdk-manifest-NN`) while it fits within S3's 50-tag budget, and spills to `.storagesdk.metadata.json` (referenced by a single `storagesdk-manifest-ref` tag, or directly when bucket tagging is full or unsupported), filtered out of `list()` results.
 
 ## Configuration
 

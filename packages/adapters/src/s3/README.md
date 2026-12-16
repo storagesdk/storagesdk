@@ -93,7 +93,7 @@ await storage.uploadUrl('new.jpg', { expiresIn: 300 });     // 5-minute PUT URL
 
 ## Snapshots and forks
 
-Each snapshot and fork is a **new bucket** in the same AWS account / S3-compatible provider, populated by server-side `CopyObject` per entry. Lineage is tracked in a manifest stored as **bucket tags** (`storagesdk-manifest-NN`, base64-encoded JSON chunks). Tags are invisible to `ListObjectsV2`, so `list({ limit: N })` returns exactly N user items. On providers that don't support bucket tagging (e.g. Cloudflare R2 returns `NotImplemented`), the adapter falls back to storing the manifest as an object at `.storagesdk.metadata.json` and `list()` filters it from results — in fallback mode a page that would have contained the manifest can come back with N-1 items.
+Each snapshot and fork is a **new bucket** in the same AWS account / S3-compatible provider, populated by server-side `CopyObject` per entry. Lineage is tracked in a manifest stored as **bucket tags** (`storagesdk-manifest-NN`, base64-encoded JSON chunks). Tags are invisible to `ListObjectsV2`, so `list({ limit: N })` returns exactly N user items. If a manifest outgrows S3's 50-tag bucket limit (including any user tags), it spills to an object at `.storagesdk.metadata.json` referenced by a single `storagesdk-manifest-ref` tag (or directly to `.storagesdk.metadata.json` when all 50 slots are already user tags) and stays object-backed afterwards. On providers that don't support bucket tagging (e.g. Cloudflare R2 returns `NotImplemented`), the adapter falls back to `.storagesdk.metadata.json` directly. Whenever the manifest lives at `.storagesdk.metadata.json`, `list()` filters it from results — a page that would have contained the manifest can come back with N-1 items.
 
 ```ts
 const snap = await storage.snapshots.create({ name: 'pre-migration' });
@@ -119,7 +119,7 @@ Both `snapshots.create` and `forks.create` follow the same five-step recipe — 
    - For snapshots → the parent bucket.
    - For forks with `fromSnapshot` set → the named snapshot bucket (must exist).
    - For forks with `fromSnapshot` omitted → the parent bucket.
-4. **Write the child's own manifest.** `manifest.write(client, sibling, emptyManifest({ location: bucket, snapshotId }))`. The manifest store tries `PutBucketTagging` first (invisible to `ListObjectsV2`), falls back to a `.storagesdk.metadata.json` object on backends that return `NotImplemented` for tag APIs.
+4. **Write the child's own manifest.** `manifest.write(client, sibling, emptyManifest({ location: bucket, snapshotId }))`. The manifest store tries `PutBucketTagging` first (invisible to `ListObjectsV2`), spills to `.storagesdk.metadata.json` behind a single `storagesdk-manifest-ref` tag if the manifest outgrows the 50-tag bucket budget, and falls back to `.storagesdk.metadata.json` on backends that return `NotImplemented` for tag APIs.
 5. **Append to the parent's manifest.** `manifest.read(client, bucket)` → push the new `SnapshotInfo` / `ForkInfo` → `manifest.write(client, bucket, ...)`. Concurrent creates on the same parent will race this read-modify-write — serialize calls per parent until that's fixed.
 
 `snapshots.get(id)` returns a `ReadOnlyAdapter` scoped to the sibling bucket; the read-only contract is enforced by type, not by bucket policy. `forks.get(name)` returns a full read/write `Adapter` scoped to the fork bucket.
